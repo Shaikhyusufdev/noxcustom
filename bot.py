@@ -38,6 +38,7 @@ DEFAULTS = {
     "delete_original": False,
     "wm_on": True,
     "wm_text": "@NOXHUB",
+    "banner_on": False,       # custom banner/thumbnail on every file
 }
 
 
@@ -61,6 +62,7 @@ def save_settings() -> None:
 
 
 SETTINGS = load_settings()
+BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(DATA_FILE)), "banner.jpg")
 
 
 def is_admin(update: Update) -> bool:
@@ -138,33 +140,93 @@ def add_watermark(data: bytes, text: str) -> BytesIO:
     return buf
 
 
+def make_thumb(raw: bytes) -> bytes:
+    """Telegram thumbnail rules: JPEG, max 320x320, under 200 KB."""
+    img = Image.open(BytesIO(raw)).convert("RGB")
+    img.thumbnail((320, 320))
+    q = 90
+    while True:
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=q)
+        if buf.tell() < 195 * 1024 or q <= 40:
+            return buf.getvalue()
+        q -= 10
+
+
+def banner_bytes():
+    if SETTINGS["banner_on"] and os.path.exists(BANNER_FILE):
+        with open(BANNER_FILE, "rb") as f:
+            return f.read()
+    return None
+
+
 # ---------- one-by-one queue per chat ----------
 QUEUES: dict[int, asyncio.Queue] = {}
 
 
+MAX_DL = 20 * 1024 * 1024  # Bot API download limit
+
+
+async def retry(fn):
+    while True:
+        try:
+            return await fn()
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+
+
 async def process(bot, chat_id: int, msg):
-    caption = build_caption(msg)
-    markup = link_markup()
+    kw = dict(caption=build_caption(msg), parse_mode=ParseMode.HTML, reply_markup=link_markup())
+    thumb = banner_bytes()
+    media = msg.animation or msg.video or msg.document or msg.audio
+
+    async def plain_copy():
+        await retry(lambda: bot.copy_message(chat_id, chat_id, msg.message_id, **kw))
+
     if msg.photo and SETTINGS["wm_on"] and SETTINGS["wm_text"]:
         f = await msg.photo[-1].get_file()
         raw = bytes(await f.download_as_bytearray())
         buf = await asyncio.to_thread(add_watermark, raw, SETTINGS["wm_text"])
-        while True:
-            try:
+
+        async def send():
+            buf.seek(0)
+            return await bot.send_photo(chat_id, buf, **kw)
+        await retry(send)
+    elif thumb and media:
+        if media.file_size and media.file_size > MAX_DL:
+            await plain_copy()
+            await bot.send_message(
+                chat_id, "⚠️ File 20MB se badi hai, banner nahi lag paya (original thumbnail rakha).",
+                reply_to_message_id=msg.message_id)
+        else:
+            f = await media.get_file()
+            buf = BytesIO()
+            await f.download_to_memory(buf)
+
+            async def send():
                 buf.seek(0)
-                await bot.send_photo(chat_id, buf, caption=caption,
-                                     parse_mode=ParseMode.HTML, reply_markup=markup)
-                break
-            except RetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
+                if msg.animation:
+                    a = msg.animation
+                    return await bot.send_animation(chat_id, buf, duration=a.duration, width=a.width,
+                                                    height=a.height, thumbnail=thumb,
+                                                    filename=a.file_name or "animation.mp4", **kw)
+                if msg.video:
+                    v = msg.video
+                    return await bot.send_video(chat_id, buf, duration=v.duration, width=v.width,
+                                                height=v.height, thumbnail=thumb, supports_streaming=True,
+                                                filename=v.file_name or "video.mp4", **kw)
+                if msg.audio:
+                    a = msg.audio
+                    return await bot.send_audio(chat_id, buf, duration=a.duration, performer=a.performer,
+                                                title=a.title, thumbnail=thumb,
+                                                filename=a.file_name or "audio.mp3", **kw)
+                d = msg.document
+                return await bot.send_document(chat_id, buf, thumbnail=thumb,
+                                               filename=d.file_name or "file", **kw)
+            await retry(send)
     else:
-        while True:
-            try:
-                await bot.copy_message(chat_id, chat_id, msg.message_id, caption=caption,
-                                       parse_mode=ParseMode.HTML, reply_markup=markup)
-                break
-            except RetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
+        await plain_copy()
+
     if SETTINGS["delete_original"]:
         try:
             await bot.delete_message(chat_id, msg.message_id)
@@ -191,11 +253,37 @@ async def worker(chat_id: int, q: asyncio.Queue, bot):
 async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
+    msg = update.effective_message
     chat_id = update.effective_chat.id
+
+    # admin pressed "Set Banner Image" -> this image becomes the banner
+    if context.user_data.get("await") == "banner":
+        is_img = bool(msg.photo) or bool(msg.document and (msg.document.mime_type or "").startswith("image/"))
+        if not is_img:
+            await msg.reply_text("❌ Sirf image bhejo (photo).")
+            return
+        context.user_data.pop("await", None)
+        try:
+            tg = await (msg.photo[-1] if msg.photo else msg.document).get_file()
+            raw = bytes(await tg.download_as_bytearray())
+            thumb = await asyncio.to_thread(make_thumb, raw)
+            os.makedirs(os.path.dirname(BANNER_FILE), exist_ok=True)
+            with open(BANNER_FILE, "wb") as f:
+                f.write(thumb)
+            SETTINGS["banner_on"] = True
+            save_settings()
+        except Exception as e:
+            await msg.reply_text(f"❌ Banner save nahi hua: {e}")
+            return
+        text, kb = panel()
+        await msg.reply_text("✅ Banner set! Ab jo bhi file bhejoge usme ye banner lagega.\n\n" + text,
+                             parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        return
+
     if chat_id not in QUEUES:
         QUEUES[chat_id] = asyncio.Queue()
         asyncio.create_task(worker(chat_id, QUEUES[chat_id], context.bot))
-    QUEUES[chat_id].put_nowait(update.effective_message)
+    QUEUES[chat_id].put_nowait(msg)
 
 
 # ---------- admin panel (buttons) ----------
@@ -209,14 +297,21 @@ def panel():
         "⚙️ <b>NOXCUSTOM Admin Panel</b>\n\n"
         f"📝 <b>Text:</b> {html.escape(s['text']) or '—'}\n"
         f"🔗 <b>Links:</b>\n{links}\n"
-        f"💧 <b>Watermark:</b> {'ON' if s['wm_on'] else 'OFF'} ({html.escape(s['wm_text'])})\n"
+        f"🖼 <b>Banner image:</b> {'ON ✅' if s['banner_on'] else 'OFF'}\n"
+        f"💧 <b>Watermark (photos):</b> {'ON' if s['wm_on'] else 'OFF'} ({html.escape(s['wm_text'])})\n"
         f"🔁 <b>Old caption:</b> {s['mode']}\n"
         f"🔗 <b>Link style:</b> {s['link_style']}\n"
         f"🗑 <b>Delete original:</b> {'ON' if s['delete_original'] else 'OFF'}"
     )
+    banner_row = [Btn("🖼 Set Banner Image", callback_data="adm:banner")]
+    if s["banner_on"]:
+        banner_row.append(Btn("⏹ Stop Banner", callback_data="adm:bannerstop"))
+    elif os.path.exists(BANNER_FILE):
+        banner_row.append(Btn("▶️ Start Banner", callback_data="adm:bannerstart"))
     kb = InlineKeyboardMarkup([
         [Btn("📝 Set Text", callback_data="adm:text"), Btn("🧹 Clear Text", callback_data="adm:cleartext")],
         [Btn("➕ Add Link(s)", callback_data="adm:addlink"), Btn("➖ Remove Link", callback_data="adm:rmlist")],
+        banner_row,
         [Btn(f"💧 Watermark: {'ON ✅' if s['wm_on'] else 'OFF ❌'}", callback_data="adm:wmtoggle"),
          Btn("✏️ Watermark Text", callback_data="adm:wmtext")],
         [Btn(f"🔁 Old caption: {s['mode']}", callback_data="adm:mode"),
@@ -249,6 +344,7 @@ PROMPTS = {
     "text": "📝 Apna banner text bhejo (multi-line chalega):",
     "addlink": ("➕ Link(s) bhejo, har line me ek:\n\n<code>Label | https://link</code>\n\n"
                 "Example:\n<code>Join Channel | https://t.me/noxhub\nDownload | https://example.com</code>"),
+    "banner": "🖼 Banner image bhejo (photo). Uske baad jo bhi file bhejoge usme ye banner lagega.",
     "wmtext": "✏️ Watermark text bhejo (example: @NOXHUB):",
 }
 
@@ -279,6 +375,10 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                   reply_markup=InlineKeyboardMarkup([[Btn("↩️ Cancel", callback_data="adm:home")]]))
     elif action == "cleartext":
         SETTINGS["text"] = ""
+        save_settings()
+        await show_panel()
+    elif action in ("bannerstop", "bannerstart"):
+        SETTINGS["banner_on"] = action == "bannerstart"
         save_settings()
         await show_panel()
     elif action == "wmtoggle":
