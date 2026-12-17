@@ -38,6 +38,7 @@ DEFAULTS = {
     "delete_original": False,
     "wm_on": True,
     "wm_text": "@NOXHUB",
+    "banner_file_id": "",     # Telegram file_id of banner photo (used as video cover)
     "banner_on": False,       # custom banner/thumbnail on every file
 }
 
@@ -192,6 +193,16 @@ async def process(bot, chat_id: int, msg):
             buf.seek(0)
             return await bot.send_photo(chat_id, buf, **kw)
         await retry(send)
+    elif msg.video and SETTINGS["banner_on"] and SETTINGS["banner_file_id"]:
+        # Video cover via file_id: no download/upload, works for any size (even 4GB)
+        try:
+            await retry(lambda: bot.send_video(chat_id, msg.video.file_id, cover=SETTINGS["banner_file_id"],
+                                               supports_streaming=True, **kw))
+        except Exception as e:
+            log.warning("cover failed: %s", e)
+            await plain_copy()
+            await bot.send_message(chat_id, f"⚠️ Banner nahi lag paya ({e}). Original video bhej di.",
+                                   reply_to_message_id=msg.message_id)
     elif thumb and media:
         if media.file_size and media.file_size > MAX_DL:
             await plain_copy()
@@ -270,6 +281,16 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
             os.makedirs(os.path.dirname(BANNER_FILE), exist_ok=True)
             with open(BANNER_FILE, "wb") as f:
                 f.write(thumb)
+            if msg.photo:
+                fid = msg.photo[-1].file_id
+            else:  # image sent as file -> upload once as photo to get a photo file_id
+                m = await context.bot.send_photo(chat_id, BytesIO(raw))
+                fid = m.photo[-1].file_id
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
+            SETTINGS["banner_file_id"] = fid
             SETTINGS["banner_on"] = True
             save_settings()
         except Exception as e:
