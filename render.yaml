@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: noxcustom-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DATA_DIR
+        value: /data   # only works if you attach a Render Disk at /data (paid)
