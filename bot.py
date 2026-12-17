@@ -3,6 +3,10 @@ import html
 import json
 import logging
 import os
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import Update
 from telegram.constants import ParseMode
@@ -189,10 +193,56 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply("✅ Saved.\n\n" + preview_text(), parse_mode=ParseMode.HTML)
 
 
+# ---------- health check + keep-alive (Render sleep na kare) ----------
+class Health(BaseHTTPRequestHandler):
+    def _ok(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+
+    def do_GET(self):
+        self._ok()
+        self.wfile.write(b"NOXCUSTOM OK")
+
+    def do_HEAD(self):
+        self._ok()
+
+    def log_message(self, *a):
+        pass
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    srv = HTTPServer(("0.0.0.0", port), Health)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("Health server on port %s", port)
+
+
+def start_keepalive():
+    url = os.getenv("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+
+    def loop():
+        while True:
+            time.sleep(600)  # every 10 min (Render sleeps after 15 min idle)
+            try:
+                urllib.request.urlopen(url + "/health", timeout=15).read()
+                log.info("keep-alive ping ok")
+            except Exception as e:
+                log.warning("keep-alive failed: %s", e)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 # ---------- main ----------
 def main():
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty - nobody can use the bot!")
+
+    asyncio.set_event_loop(asyncio.new_event_loop())  # fixes "no current event loop"
+    start_health_server()
+    start_keepalive()
 
     app = Application.builder().token(TOKEN).concurrent_updates(False).build()
     app.add_handler(CommandHandler("start", start))
@@ -202,18 +252,7 @@ def main():
         | filters.ANIMATION | filters.VOICE | filters.VIDEO_NOTE
     )
     app.add_handler(MessageHandler(media & filters.ChatType.PRIVATE, on_media))
-
-    base_url = os.getenv("RENDER_EXTERNAL_URL")  # set automatically on Render web services
-    if base_url:
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=int(os.getenv("PORT", "10000")),
-            url_path=TOKEN,
-            webhook_url=f"{base_url}/{TOKEN}",
-            drop_pending_updates=True,
-        )
-    else:
-        app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
