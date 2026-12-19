@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -39,6 +40,7 @@ DEFAULTS = {
     "wm_on": True,
     "wm_text": "@NOXHUB",
     "banner_file_id": "",     # Telegram file_id of banner photo (used as video cover)
+    "admins": [],             # extra admins added from the panel (user IDs)
     "banner_on": False,       # custom banner/thumbnail on every file
 }
 
@@ -68,7 +70,23 @@ BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(DATA_FILE)), "banner.
 
 def is_admin(update: Update) -> bool:
     u = update.effective_user
-    return bool(u and u.id in ADMIN_IDS)
+    return bool(u and (u.id in ADMIN_IDS or u.id in SETTINGS["admins"]))
+
+
+def uid_from_forward(msg):
+    u = getattr(getattr(msg, "forward_origin", None), "sender_user", None)
+    return u.id if u else None
+
+
+def admins_panel():
+    owners = "\n".join(f"  👑 <code>{i}</code>" for i in sorted(ADMIN_IDS)) or "  —"
+    extra = "\n".join(f"  👤 <code>{i}</code>" for i in SETTINGS["admins"]) or "  —"
+    text = f"👥 <b>Admins</b>\n\n<b>Owners (permanent):</b>\n{owners}\n\n<b>Added admins:</b>\n{extra}"
+    kb = InlineKeyboardMarkup([
+        [Btn("➕ Add Admin", callback_data="adm:addadmin"), Btn("➖ Remove Admin", callback_data="adm:rmadmlist")],
+        [Btn("↩️ Back", callback_data="adm:home")],
+    ])
+    return text, kb
 
 
 # ---------- caption / buttons ----------
@@ -267,6 +285,19 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat_id = update.effective_chat.id
 
+    if context.user_data.get("await") == "addadmin":
+        fid = uid_from_forward(msg)
+        if not fid:
+            await msg.reply_text("❌ User ID nahi mili (forward privacy hidden). Numeric ID text me bhejo.")
+            return
+        context.user_data.pop("await", None)
+        if fid not in ADMIN_IDS and fid not in SETTINGS["admins"]:
+            SETTINGS["admins"].append(fid)
+            save_settings()
+        text, kb = admins_panel()
+        await msg.reply_text("✅ Admin added\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
     # admin pressed "Set Banner Image" -> this image becomes the banner
     if context.user_data.get("await") == "banner":
         is_img = bool(msg.photo) or bool(msg.document and (msg.document.mime_type or "").startswith("image/"))
@@ -338,6 +369,7 @@ def panel():
         [Btn(f"🔁 Old caption: {s['mode']}", callback_data="adm:mode"),
          Btn(f"🔗 Links: {s['link_style']}", callback_data="adm:style")],
         [Btn(f"🗑 Delete original: {'ON ✅' if s['delete_original'] else 'OFF ❌'}", callback_data="adm:del")],
+        [Btn("👥 Admins", callback_data="adm:admins")],
         [Btn("🔄 Refresh", callback_data="adm:home"), Btn("❌ Close", callback_data="adm:close")],
     ])
     return text, kb
@@ -354,7 +386,9 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("⛔ You are not allowed to use this bot.")
+        await update.message.reply_text(
+            f"⛔ You are not allowed to use this bot.\nYour ID: <code>{update.effective_user.id}</code>\n"
+            "(Admin ko ye ID bhejo taaki wo tumhe add kar sake.)", parse_mode=ParseMode.HTML)
         return
     await update.message.reply_text(
         "👋 <b>NOXCUSTOM</b>\nFile/video/photo bhejo, main custom text + links ke saath repost karunga.\n"
@@ -366,6 +400,8 @@ PROMPTS = {
     "addlink": ("➕ Link(s) bhejo, har line me ek:\n\n<code>Label | https://link</code>\n\n"
                 "Example:\n<code>Join Channel | https://t.me/noxhub\nDownload | https://example.com</code>"),
     "banner": "🖼 Banner image bhejo (photo). Uske baad jo bhi file bhejoge usme ye banner lagega.",
+    "addadmin": ("👤 Naye admin ki <b>numeric User ID</b> bhejo (ID @userinfobot se milti hai),\n"
+                 "ya uska koi message yahan <b>forward</b> karo.\nEk saath kai ID bhi bhej sakte ho."),
     "wmtext": "✏️ Watermark text bhejo (example: @NOXHUB):",
 }
 
@@ -394,6 +430,23 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["await"] = action
         await q.edit_message_text(PROMPTS[action], parse_mode=ParseMode.HTML,
                                   reply_markup=InlineKeyboardMarkup([[Btn("↩️ Cancel", callback_data="adm:home")]]))
+    elif action == "admins":
+        text, kb = admins_panel()
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    elif action == "rmadmlist":
+        if not SETTINGS["admins"]:
+            await q.answer("Koi added admin nahi hai", show_alert=True)
+            return
+        rows = [[Btn(f"❌ {i}", callback_data=f"adm:xa{i}")] for i in SETTINGS["admins"]]
+        rows.append([Btn("↩️ Back", callback_data="adm:admins")])
+        await q.edit_message_text("Jis admin ko hatana hai uspe tap karo:", reply_markup=InlineKeyboardMarkup(rows))
+    elif action.startswith("xa") and action[2:].isdigit():
+        uid = int(action[2:])
+        if uid in SETTINGS["admins"]:
+            SETTINGS["admins"].remove(uid)
+            save_settings()
+        text, kb = admins_panel()
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     elif action == "cleartext":
         SETTINGS["text"] = ""
         save_settings()
@@ -444,6 +497,24 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         SETTINGS["text"] = val
     elif mode == "wmtext":
         SETTINGS["wm_text"] = val
+    elif mode == "addadmin":
+        ids = [int(x) for x in re.findall(r"\d{5,}", val)]
+        fid = uid_from_forward(update.message)
+        if fid:
+            ids.append(fid)
+        if not ids:
+            context.user_data["await"] = "addadmin"
+            await update.message.reply_text(
+                "❌ ID nahi mili. Numeric ID bhejo, ya aisa message forward karo jisme user ka naam dikhe "
+                "(privacy hidden ho to ID se add karo).")
+            return
+        for i in ids:
+            if i not in ADMIN_IDS and i not in SETTINGS["admins"]:
+                SETTINGS["admins"].append(i)
+                try:
+                    await context.bot.send_message(i, "✅ Tumhe NOXCUSTOM bot ka admin bana diya gaya hai. /admin dabao.")
+                except Exception:
+                    pass
     elif mode == "addlink":
         added = 0
         for line in val.splitlines():
